@@ -1,6 +1,6 @@
 # keel-web
 
-Pure-Keel web framework built on top of `std.http` and `std.net` from [Keel](https://github.com/keellang/keel-lang).
+Pure-Keel web framework built on top of `std.http` and `std.net` from [Keel](https://github.com/keellang/keel).
 
 ## Features
 
