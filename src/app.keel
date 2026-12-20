@@ -1,0 +1,239 @@
+package keel_web version "0.1.0"
+module app
+
+import package std
+import module context
+import module middleware
+import module router
+
+pub record App(
+  routes: List[router.Route],
+  middlewares: List[middleware.Middleware],
+  config: std.http.ServerConfig
+) {
+  pub fn with_config(self, cfg: std.http.ServerConfig) -> App / {} {
+    self.copy(config = cfg)
+  }
+
+  pub fn use_middleware(self, mw: middleware.Middleware) -> App / {} {
+    let next = List[middleware.Middleware].build { lb =>
+      let mut i = 0
+      while i < self.middlewares.len {
+        match self.middlewares.get(i) {
+          .Some(m) => lb.push(m),
+          .None => unit
+        }
+        i = i + 1
+      }
+      lb.push(mw)
+    }
+    self.copy(middlewares = next)
+  }
+
+  pub fn route(self, method: String, pattern: String, handler: middleware.Handler) -> App / {} {
+    let segs = router.compile_pattern(pattern)
+    let r = router.Route(method, pattern, segs, handler)
+    let next = List[router.Route].build { lb =>
+      let mut i = 0
+      while i < self.routes.len {
+        match self.routes.get(i) {
+          .Some(x) => lb.push(x),
+          .None => unit
+        }
+        i = i + 1
+      }
+      lb.push(r)
+    }
+    self.copy(routes = next)
+  }
+
+  pub fn get(self, pattern: String, handler: middleware.Handler) -> App / {} =
+    self.route("GET", pattern, handler)
+
+  pub fn post(self, pattern: String, handler: middleware.Handler) -> App / {} =
+    self.route("POST", pattern, handler)
+
+  pub fn put(self, pattern: String, handler: middleware.Handler) -> App / {} =
+    self.route("PUT", pattern, handler)
+
+  pub fn patch(self, pattern: String, handler: middleware.Handler) -> App / {} =
+    self.route("PATCH", pattern, handler)
+
+  pub fn delete(self, pattern: String, handler: middleware.Handler) -> App / {} =
+    self.route("DELETE", pattern, handler)
+
+  pub fn get_result(
+    self,
+    pattern: String,
+    f: Sendable fn(context.Context) -> Result[std.http.Response, context.HttpError] / {IO, Async, Mut}
+  ) -> App / {} = self.get(pattern, middleware.result_handler(f))
+
+  pub fn post_result(
+    self,
+    pattern: String,
+    f: Sendable fn(context.Context) -> Result[std.http.Response, context.HttpError] / {IO, Async, Mut}
+  ) -> App / {} = self.post(pattern, middleware.result_handler(f))
+
+  pub fn put_result(
+    self,
+    pattern: String,
+    f: Sendable fn(context.Context) -> Result[std.http.Response, context.HttpError] / {IO, Async, Mut}
+  ) -> App / {} = self.put(pattern, middleware.result_handler(f))
+
+  pub fn delete_result(
+    self,
+    pattern: String,
+    f: Sendable fn(context.Context) -> Result[std.http.Response, context.HttpError] / {IO, Async, Mut}
+  ) -> App / {} = self.delete(pattern, middleware.result_handler(f))
+
+  pub fn scope(
+    self,
+    prefix: String,
+    group_mws: List[middleware.Middleware],
+    configure: scoped fn(App) -> App / {}
+  ) -> App / {} {
+    let sub = configure(empty())
+    let next = List[router.Route].build { lb =>
+      let mut i = 0
+      while i < self.routes.len {
+        match self.routes.get(i) {
+          .Some(r) => lb.push(r),
+          .None => unit
+        }
+        i = i + 1
+      }
+      let combined_mws = List[middleware.Middleware].build { mb =>
+        let mut gi = 0
+        while gi < group_mws.len {
+          match group_mws.get(gi) { .Some(m) => mb.push(m), .None => unit }
+          gi = gi + 1
+        }
+        let mut si = 0
+        while si < sub.middlewares.len {
+          match sub.middlewares.get(si) { .Some(m) => mb.push(m), .None => unit }
+          si = si + 1
+        }
+      }
+      let mut j = 0
+      while j < sub.routes.len {
+        match sub.routes.get(j) {
+          .Some(sr) => {
+            let full_pat = router.join_prefix(prefix, sr.pattern)
+            let wrapped = middleware.compose(combined_mws, sr.handler)
+            lb.push(router.Route(sr.method, full_pat, router.compile_pattern(full_pat), wrapped))
+          },
+          .None => unit
+        }
+        j = j + 1
+      }
+    }
+    self.copy(routes = next)
+  }
+
+  pub fn resources(self, prefix: String, ctrl: router.ResourceController) -> App / {} {
+    let mut cur = self
+    let base = router.join_prefix(prefix, "")
+    let item = router.join_prefix(prefix, ":id")
+    match ctrl.index {
+      .Some(h) => { cur = cur.get(base, h) },
+      .None => unit
+    }
+    match ctrl.create {
+      .Some(h) => { cur = cur.post(base, h) },
+      .None => unit
+    }
+    match ctrl.show {
+      .Some(h) => { cur = cur.get(item, h) },
+      .None => unit
+    }
+    match ctrl.update {
+      .Some(h) => { cur = cur.put(item, h) },
+      .None => unit
+    }
+    match ctrl.destroy {
+      .Some(h) => { cur = cur.delete(item, h) },
+      .None => unit
+    }
+    cur
+  }
+
+  pub fn dispatch(self, req: std.http.Request) -> std.http.Response / {IO, Async, Mut} {
+    let routes = self.routes
+    let terminal = middleware.Handler((ctx) => {
+      match router.match_route(routes, ctx.method(), ctx.path()) {
+        .Matched(h, params) => {
+          let bound = ctx.copy(req = ctx.req.copy(params = params), params = params)
+          await h.run(bound)
+        },
+        .MethodNotAllowed(allow) => std.http.method_not_allowed(allow),
+        .NotFound => context.not_found("route not found").to_response()
+      }
+    })
+    let pipeline = middleware.compose(self.middlewares, terminal)
+    let ctx = context.from_request(req, Map[String, String].build { _ => unit })
+    await pipeline.run(ctx)
+  }
+
+  pub fn to_http_handler(self) -> Sendable fn(std.http.Request) -> std.http.Response / {IO, Async, Mut} / {} {
+    let app_copy = self
+    (req) => await app_copy.dispatch(req)
+  }
+
+  pub fn serve_until(
+    self,
+    listener: std.net.TcpListener,
+    shutdown: Channel[Unit]
+  ) -> Result[Unit, String] / {IO, Async, Mut} {
+    await std.http.serve_until(listener, shutdown, self.config, self.to_http_handler())
+  }
+
+  pub fn listen(self, host: String, port: Int) -> Result[Unit, String] / {IO, Async, Mut} {
+    let listener = await std.net.listen(host, port)?
+    defer { let _ = listener.close() }
+    let shutdown = Channel[Unit].new()
+    await self.serve_until(listener, shutdown)
+  }
+}
+
+pub fn empty() -> App / {} {
+  App(
+    List[router.Route].build { _ => unit },
+    List[middleware.Middleware].build { _ => unit },
+    std.http.default_config()
+  )
+}
+
+pub fn test_request(method: String, target: String, headers: Map[String, String], body: Bytes) -> std.http.Request / {} {
+  let raw_wire = Bytes.build { b =>
+    b.push_string("${method} ${target} HTTP/1.1\r\n")
+    let entries = headers.entries()
+    let mut i = 0
+    while i < entries.len {
+      match entries.get(i) {
+        .Some((k, v)) => b.push_string("${k}: ${v}\r\n"),
+        .None => unit
+      }
+      i = i + 1
+    }
+    if body.len > 0 {
+      b.push_string("content-length: ${body.len}\r\n")
+    }
+    b.push_string("\r\n")
+    if body.len > 0 {
+      body.with_slice(0..<body.len) { sl => b.push_slice(sl) }
+    }
+  }
+  match std.http.parse_request(raw_wire, std.http.default_config()) {
+    .Ok(r) => r,
+    .Err(_) => std.http.Request(
+      method,
+      target,
+      target,
+      "",
+      Map[String, String].build { _ => unit },
+      Map[String, String].build { _ => unit },
+      headers,
+      body
+    )
+  }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "web_api"
+version = "0.1.0"
+entry = "main"
+src_dir = "src"
+
+[dependencies]
+std = { builtin = "std" }
+keel_web = { path = "../.." }

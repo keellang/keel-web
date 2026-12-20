@@ -1,0 +1,186 @@
+package web_api version "0.1.0"
+module main
+
+import package std
+import package keel_web
+
+record TodoItem(id: Int, title: String, done: Bool)
+
+fn task_json(t: TodoItem) -> keel_web.json.Json / {} {
+  keel_web.json.obj([
+    ("id", keel_web.json.Json.Int(t.id)),
+    ("title", keel_web.json.Json.Str(t.title)),
+    ("done", keel_web.json.Json.Bool(t.done))
+  ])
+}
+
+fn parse_port(s: String) -> Option[Int] / {} {
+  let raw = s.bytes()
+  if raw.len == 0 { return .None }
+  let mut acc = 0
+  let mut i = 0
+  while i < raw.len {
+    let c = raw.byte_at(i)
+    if c < 48 || c > 57 { return .None }
+    acc = acc * 10 + (c - 48)
+    if acc > 65535 { return .None }
+    i = i + 1
+  }
+  .Some(acc)
+}
+
+fn build_app(shutdown: Channel[Unit]) -> keel_web.app.App / {} {
+  let store = Mutex[List[TodoItem]].new(List[TodoItem].build { _ => unit })
+  let next_id = Atomic[Int].new(1)
+  let auth = keel_web.middleware.bearer_auth((tok) => {
+    if tok == "dev-token" { .Some("developer") } else { .None }
+  })
+
+  let tasks_ctrl = keel_web.router.ResourceController(
+    .Some(keel_web.middleware.Handler((ctx) => {
+      let items = store.with_lock { g => g.get() }
+      let arr = List[keel_web.json.Json].build { lb =>
+        let mut i = 0
+        while i < items.len {
+          match items.get(i) {
+            .Some(t) => lb.push(task_json(t)),
+            .None => unit
+          }
+          i = i + 1
+        }
+      }
+      ctx.json_ok(keel_web.json.arr(arr))
+    })),
+    .Some(keel_web.middleware.result_handler((ctx) => {
+      let body = ctx.json_body()?
+      let title = match keel_web.json.obj_str(body, "title") {
+        .Some(t) if t != "" => t,
+        _ => return .Err(keel_web.context.unprocessable("title is required"))
+      }
+      let id = next_id.fetch_add(1)
+      let item = TodoItem(id, title, false)
+      store.with_lock { g =>
+        let cur = g.get()
+        let next = List[TodoItem].build { lb =>
+          let mut i = 0
+          while i < cur.len {
+            match cur.get(i) { .Some(x) => lb.push(x), .None => unit }
+            i = i + 1
+          }
+          lb.push(item)
+        }
+        g.set(next)
+      }
+      .Ok(ctx.json_created(task_json(item)))
+    })),
+    .Some(keel_web.middleware.result_handler((ctx) => {
+      let id = ctx.param_int("id")?
+      let items = store.with_lock { g => g.get() }
+      let mut i = 0
+      while i < items.len {
+        match items.get(i) {
+          .Some(t) if t.id == id => return .Ok(ctx.json_ok(task_json(t))),
+          _ => unit
+        }
+        i = i + 1
+      }
+      .Err(keel_web.context.not_found("task ${id} not found"))
+    })),
+    .Some(keel_web.middleware.result_handler((ctx) => {
+      let id = ctx.param_int("id")?
+      let body = ctx.json_body()?
+      let done_v = match keel_web.json.obj_bool(body, "done") {
+        .Some(b) => b,
+        .None => return .Err(keel_web.context.bad_request("boolean 'done' required"))
+      }
+      let updated = store.with_lock { g =>
+        let cur = g.get()
+        let mut hit: Option[TodoItem] = .None
+        let next = List[TodoItem].build { lb =>
+          let mut i = 0
+          while i < cur.len {
+            match cur.get(i) {
+              .Some(t) => {
+                if t.id == id {
+                  let nt = t.copy(done = done_v)
+                  hit = .Some(nt)
+                  lb.push(nt)
+                } else {
+                  lb.push(t)
+                }
+              },
+              .None => unit
+            }
+            i = i + 1
+          }
+        }
+        g.set(next)
+        hit
+      }
+      match updated {
+        .Some(t) => .Ok(ctx.json_ok(task_json(t))),
+        .None => .Err(keel_web.context.not_found("task ${id} not found"))
+      }
+    })),
+    .Some(keel_web.middleware.result_handler((ctx) => {
+      let id = ctx.param_int("id")?
+      let ok_del = store.with_lock { g =>
+        let cur = g.get()
+        let mut removed = false
+        let next = List[TodoItem].build { lb =>
+          let mut i = 0
+          while i < cur.len {
+            match cur.get(i) {
+              .Some(t) => { if t.id == id { removed = true } else { lb.push(t) } },
+              .None => unit
+            }
+            i = i + 1
+          }
+        }
+        g.set(next)
+        removed
+      }
+      if ok_del { .Ok(std.http.no_content()) }
+      else { .Err(keel_web.context.not_found("task ${id} not found")) }
+    }))
+  )
+
+  keel_web.app.empty()
+    .use_middleware(keel_web.middleware.recover_json())
+    .use_middleware(keel_web.middleware.request_id("x-request-id"))
+    .use_middleware(keel_web.middleware.cors("*"))
+    .get("/health", keel_web.middleware.Handler((_) => {
+      std.http.json(200, keel_web.json.stringify(keel_web.json.obj([
+        ("status", keel_web.json.Json.Str("ok"))
+      ])))
+    }))
+    .get("/boom", keel_web.middleware.Handler((_) => {
+      panic("demo crash")
+    }))
+    .post("/admin/shutdown", keel_web.middleware.Handler((_) => {
+      await shutdown.send(unit)
+      std.http.ok("shutting down")
+    }))
+    .scope("/api/v1", [auth], (sub) => {
+      sub.resources("/tasks", tasks_ctrl)
+    })
+}
+
+fn main(args: List[String]) -> Result[Unit, String] / {IO, Async, Mut} {
+  let port = match args.get(0) {
+    .Some(s) => {
+      match parse_port(s) {
+        .Some(p) => p,
+        .None => return .Err("invalid port: ${s}")
+      }
+    },
+    .None => 8080
+  }
+  let listener = await std.net.listen("127.0.0.1", port)?
+  defer { let _ = listener.close() }
+  let (host, bound_port) = listener.local_addr()?
+  let _ = std.io.println("LISTENING ${host}:${bound_port}")
+  let shutdown = Channel[Unit].new()
+  let app = build_app(shutdown)
+  await app.serve_until(listener, shutdown)
+}

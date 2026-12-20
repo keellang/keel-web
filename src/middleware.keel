@@ -1,0 +1,197 @@
+package keel_web version "0.1.0"
+module middleware
+
+import package std
+import module json
+import module context
+
+pub record Handler(
+  func: Sendable fn(context.Context) -> std.http.Response / {IO, Async, Mut}
+) {
+  pub fn run(self, ctx: context.Context) -> std.http.Response / {IO, Async, Mut} {
+    let f = self.func
+    await f(ctx)
+  }
+}
+
+pub record Middleware(
+  func: Sendable fn(context.Context, Handler) -> std.http.Response / {IO, Async, Mut}
+) {
+  pub fn run(self, ctx: context.Context, next: Handler) -> std.http.Response / {IO, Async, Mut} {
+    let f = self.func
+    await f(ctx, next)
+  }
+}
+
+pub fn result_handler(
+  f: Sendable fn(context.Context) -> Result[std.http.Response, context.HttpError] / {IO, Async, Mut}
+) -> Handler / {} {
+  Handler((ctx) => {
+    match await f(ctx) {
+      .Ok(resp) => resp,
+      .Err(e) => e.to_response()
+    }
+  })
+}
+
+pub fn compose(mws: List[Middleware], target: Handler) -> Handler / {} {
+  let mut cur = target
+  let mut i = mws.len - 1
+  while i >= 0 {
+    match mws.get(i) {
+      .Some(mw) => {
+        let next = cur
+        cur = Handler((ctx) => await mw.run(ctx, next))
+      },
+      .None => unit
+    }
+    i = i - 1
+  }
+  cur
+}
+
+pub fn recover_json() -> Middleware / {} {
+  Middleware((ctx, next) => {
+    match recover { await next.run(ctx) } {
+      .Ok(resp) => resp,
+      .Err(f) => {
+        if f.primary == "cancelled" {
+          panic("cancelled")
+        }
+        context.internal_error("internal server error").to_response()
+      }
+    }
+  })
+}
+
+pub fn request_id(header_name: String) -> Middleware / {} {
+  let seq = Atomic[Int].new(1)
+  Middleware((ctx, next) => {
+    let rid = match ctx.header(header_name) {
+      .Some(existing) if existing != "" => existing,
+      _ => "req-${seq.fetch_add(1)}"
+    }
+    let next_ctx = ctx.with_local("request_id", rid)
+    let resp = await next.run(next_ctx)
+    resp.with_header(header_name, rid)
+  })
+}
+
+pub fn cors(allow_origin: String) -> Middleware / {} {
+  Middleware((ctx, next) => {
+    if ctx.method() == "OPTIONS" {
+      return std.http.no_content()
+        .with_header("access-control-allow-origin", allow_origin)
+        .with_header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        .with_header("access-control-allow-headers", "Authorization, Content-Type, X-Request-Id")
+    }
+    let resp = await next.run(ctx)
+    resp
+      .with_header("access-control-allow-origin", allow_origin)
+      .with_header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+      .with_header("access-control-allow-headers", "Authorization, Content-Type, X-Request-Id")
+  })
+}
+
+fn strip_bearer_prefix(auth_val: String) -> Option[String] / {} {
+  let raw = auth_val.bytes()
+  if raw.len <= 7 { return .None }
+  let prefix_b = Bytes.build { b =>
+    raw.with_slice(0..<7) { sl => b.push_slice(sl) }
+  }
+  let prefix = match prefix_b.to_string() {
+    .Ok(s) => std.http.ascii_lower(s),
+    .Err(_) => return .None
+  }
+  if prefix != "bearer " { return .None }
+  let tok_b = Bytes.build { b =>
+    raw.with_slice(7..<raw.len) { sl => b.push_slice(sl) }
+  }
+  match tok_b.to_string() {
+    .Ok(tok) if tok != "" => .Some(tok),
+    _ => .None
+  }
+}
+
+pub fn bearer_auth(
+  validator: Sendable fn(String) -> Option[String] / {}
+) -> Middleware / {} {
+  Middleware((ctx, next) => {
+    let hdr = match ctx.header("authorization") {
+      .Some(v) => v,
+      .None => return context.unauthorized("missing Authorization header").to_response()
+    }
+    let token = match strip_bearer_prefix(hdr) {
+      .Some(t) => t,
+      .None => return context.unauthorized("expected Bearer token").to_response()
+    }
+    match validator(token) {
+      .Some(subject) => await next.run(ctx.with_local("auth_subject", subject)),
+      .None => context.unauthorized("invalid Bearer token").to_response()
+    }
+  })
+}
+
+fn hex_digit(n: Int) -> Int / {} {
+  if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn push_hex_escape(b: scoped mut Bytes, prefix: String, byte_val: Int) -> Unit / {} {
+  b.push_string(prefix)
+  b.push_byte(hex_digit((byte_val >>> 4) & 15))
+  b.push_byte(hex_digit(byte_val & 15))
+}
+
+pub fn escape_log_text(s: String) -> String / {} {
+  let raw = s.bytes()
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      let c = raw.byte_at(i)
+      if c == 92 {
+        b.push_string("\\\\")
+        i = i + 1
+      } else if c == 13 {
+        b.push_string("\\r")
+        i = i + 1
+      } else if c == 10 {
+        b.push_string("\\n")
+        i = i + 1
+      } else if c == 9 {
+        b.push_string("\\t")
+        i = i + 1
+      } else if c < 32 || c == 127 {
+        push_hex_escape(b, "\\x", c)
+        i = i + 1
+      } else if c == 194 && i + 1 < raw.len {
+        let c2 = raw.byte_at(i + 1)
+        if c2 >= 128 && c2 <= 159 {
+          push_hex_escape(b, "\\u00", c2)
+          i = i + 2
+        } else {
+          b.push_byte(c)
+          i = i + 1
+        }
+      } else {
+        b.push_byte(c)
+        i = i + 1
+      }
+    }
+  }
+  match out.to_string() {
+    .Ok(t) => t,
+    .Err(_) => ""
+  }
+}
+
+pub fn logger(
+  sink: Sendable fn(String) -> Unit / {IO, Mut}
+) -> Middleware / {} {
+  Middleware((ctx, next) => {
+    let resp = await next.run(ctx)
+    let safe_method = escape_log_text(ctx.method())
+    let safe_path = escape_log_text(ctx.path())
+    sink("${safe_method} ${safe_path} -> ${resp.status}")
+    resp
+  })
+}

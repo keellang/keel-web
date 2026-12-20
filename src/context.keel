@@ -1,0 +1,111 @@
+package keel_web version "0.1.0"
+module context
+
+import package std
+import module json
+
+pub record HttpError(status: Int, code: String, message: String) {
+  pub fn to_response(self) -> std.http.Response / {} {
+    let payload = json.obj([
+      ("error", json.Json.Str(self.code)),
+      ("message", json.Json.Str(self.message))
+    ])
+    std.http.json(self.status, json.stringify(payload))
+  }
+}
+
+pub fn bad_request(msg: String) -> HttpError / {} = HttpError(400, "bad_request", msg)
+pub fn unauthorized(msg: String) -> HttpError / {} = HttpError(401, "unauthorized", msg)
+pub fn forbidden(msg: String) -> HttpError / {} = HttpError(403, "forbidden", msg)
+pub fn not_found(msg: String) -> HttpError / {} = HttpError(404, "not_found", msg)
+pub fn conflict(msg: String) -> HttpError / {} = HttpError(409, "conflict", msg)
+pub fn unprocessable(msg: String) -> HttpError / {} = HttpError(422, "unprocessable_entity", msg)
+pub fn internal_error(msg: String) -> HttpError / {} = HttpError(500, "internal_error", msg)
+
+fn parse_signed_int(s: String) -> Option[Int] / {} {
+  let raw = s.bytes()
+  if raw.len == 0 { return .None }
+  let mut i = 0
+  let mut neg = false
+  if raw.byte_at(0) == 45 {
+    neg = true
+    i = 1
+    if raw.len == 1 { return .None }
+  }
+  let mut acc = 0
+  while i < raw.len {
+    let c = raw.byte_at(i)
+    if c < 48 || c > 57 { return .None }
+    if acc > 900000000000000000 { return .None }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  .Some(if neg { -acc } else { acc })
+}
+
+pub record Context(
+  req: std.http.Request,
+  params: Map[String, String],
+  query: Map[String, String],
+  locals: Map[String, String]
+) {
+  pub fn method(self) -> String / {} = self.req.method
+  pub fn path(self) -> String / {} = self.req.path
+  pub fn param(self, name: String) -> Option[String] / {} = self.params.get(name)
+  pub fn query_param(self, name: String) -> Option[String] / {} = self.query.get(name)
+  pub fn header(self, name: String) -> Option[String] / {} = self.req.header(name)
+  pub fn local(self, name: String) -> Option[String] / {} = self.locals.get(name)
+
+  pub fn param_int(self, name: String) -> Result[Int, HttpError] / {} {
+    match self.params.get(name) {
+      .None => .Err(bad_request("missing path parameter '${name}'")),
+      .Some(raw) => {
+        match parse_signed_int(raw) {
+          .Some(n) => .Ok(n),
+          .None => .Err(bad_request("path parameter '${name}' must be an integer"))
+        }
+      }
+    }
+  }
+
+  pub fn with_local(self, key: String, value: String) -> Context / {} {
+    let next = Map[String, String].build { m =>
+      let entries = self.locals.entries()
+      let mut i = 0
+      while i < entries.len {
+        match entries.get(i) {
+          .Some((k, v)) => { let _ = m.insert(k, v) },
+          .None => unit
+        }
+        i = i + 1
+      }
+      let _ = m.insert(key, value)
+    }
+    self.copy(locals = next)
+  }
+
+  pub fn json_body(self) -> Result[json.Json, HttpError] / {} {
+    let txt = match self.req.body_text() {
+      .Ok(s) => s,
+      .Err(_) => return .Err(bad_request("request body is not valid UTF-8"))
+    }
+    match json.parse(txt) {
+      .Ok(j) => .Ok(j),
+      .Err(e) => .Err(bad_request("invalid JSON body: ${e}"))
+    }
+  }
+
+  pub fn json_ok(self, value: json.Json) -> std.http.Response / {} {
+    let _ = self.req.method
+    std.http.json(200, json.stringify(value))
+  }
+
+  pub fn json_created(self, value: json.Json) -> std.http.Response / {} {
+    let _ = self.req.method
+    std.http.json(201, json.stringify(value))
+  }
+}
+
+pub fn from_request(req: std.http.Request, params: Map[String, String]) -> Context / {} {
+  Context(req.copy(params = params), params, req.query, Map[String, String].build { _ => unit })
+}

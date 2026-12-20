@@ -1,0 +1,239 @@
+package keel_web version "0.1.0"
+module router
+
+import package std
+import module middleware
+
+pub enum Segment {
+  Lit(text: String),
+  Param(name: String),
+  Wildcard(name: String)
+}
+
+pub record Route(
+  method: String,
+  pattern: String,
+  segments: List[Segment],
+  handler: middleware.Handler
+)
+
+pub record ResourceController(
+  index: Option[middleware.Handler],
+  create: Option[middleware.Handler],
+  show: Option[middleware.Handler],
+  update: Option[middleware.Handler],
+  destroy: Option[middleware.Handler]
+)
+
+pub enum MatchResult {
+  Matched(handler: middleware.Handler, params: Map[String, String]),
+  MethodNotAllowed(allow: String),
+  NotFound
+}
+
+fn slice_str(raw: Bytes, start: Int, stop: Int) -> String / {} {
+  if start >= stop { return "" }
+  let b = Bytes.build { out =>
+    raw.with_slice(start..<stop) { sl => out.push_slice(sl) }
+  }
+  match b.to_string() {
+    .Ok(s) => s,
+    .Err(_) => ""
+  }
+}
+
+pub fn split_path(path: String) -> List[String] / {} {
+  let raw = path.bytes()
+  List[String].build { lb =>
+    let mut i = 0
+    while i < raw.len {
+      while i < raw.len && raw.byte_at(i) == 47 {
+        i = i + 1
+      }
+      if i >= raw.len { break }
+      let start = i
+      while i < raw.len && raw.byte_at(i) != 47 {
+        i = i + 1
+      }
+      lb.push(slice_str(raw, start, i))
+    }
+  }
+}
+
+pub fn join_prefix(prefix: String, path: String) -> String / {} {
+  let p_segs = split_path(prefix)
+  let r_segs = split_path(path)
+  let all = List[String].build { lb =>
+    let mut i = 0
+    while i < p_segs.len {
+      match p_segs.get(i) {
+        .Some(s) => lb.push(s),
+        .None => unit
+      }
+      i = i + 1
+    }
+    let mut j = 0
+    while j < r_segs.len {
+      match r_segs.get(j) {
+        .Some(s) => lb.push(s),
+        .None => unit
+      }
+      j = j + 1
+    }
+  }
+  if all.len == 0 {
+    return "/"
+  }
+  "/".concat(all.join("/"))
+}
+
+pub fn compile_pattern(pattern: String) -> List[Segment] / {} {
+  let parts = split_path(pattern)
+  List[Segment].build { lb =>
+    let mut i = 0
+    while i < parts.len {
+      match parts.get(i) {
+        .Some(seg) => {
+          let raw = seg.bytes()
+          if raw.len > 1 && raw.byte_at(0) == 58 {
+            lb.push(Segment.Param(slice_str(raw, 1, raw.len)))
+          } else if raw.len > 1 && raw.byte_at(0) == 42 {
+            lb.push(Segment.Wildcard(slice_str(raw, 1, raw.len)))
+          } else {
+            lb.push(Segment.Lit(seg))
+          }
+        },
+        .None => unit
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn match_segments(pat: List[Segment], actual: List[String]) -> Option[Map[String, String]] / {} {
+  let mut matched = true
+  let params = Map[String, String].build { mb =>
+    let mut pi = 0
+    let mut ai = 0
+    while pi < pat.len {
+      match pat.get(pi) {
+        .Some(.Wildcard(name)) => {
+          let suffix_len = pat.len - 1 - pi
+          if actual.len - ai < suffix_len {
+            matched = false
+            break
+          }
+          let wild_end = actual.len - suffix_len
+          let rest = List[String].build { rb =>
+            let mut k = ai
+            while k < wild_end {
+              match actual.get(k) {
+                .Some(s) => rb.push(s),
+                .None => unit
+              }
+              k = k + 1
+            }
+          }
+          let _ = mb.insert(name, rest.join("/"))
+          ai = wild_end
+          pi = pi + 1
+        },
+        .Some(.Param(name)) => {
+          match actual.get(ai) {
+            .Some(v) => {
+              let _ = mb.insert(name, v)
+              pi = pi + 1
+              ai = ai + 1
+            },
+            .None => {
+              matched = false
+              break
+            }
+          }
+        },
+        .Some(.Lit(lit)) => {
+          match actual.get(ai) {
+            .Some(v) if v == lit => {
+              pi = pi + 1
+              ai = ai + 1
+            },
+            _ => {
+              matched = false
+              break
+            }
+          }
+        },
+        .None => {
+          matched = false
+          break
+        }
+      }
+    }
+    if matched && ai != actual.len {
+      matched = false
+    }
+  }
+  if matched { .Some(params) } else { .None }
+}
+
+fn insert_sorted_unique(items: List[String], value: String) -> List[String] / {} {
+  let mut seen = false
+  let mut inserted = false
+  let out = List[String].build { lb =>
+    let mut i = 0
+    while i < items.len {
+      match items.get(i) {
+        .Some(cur) => {
+          if cur == value {
+            seen = true
+          }
+          if !inserted && !seen && value < cur {
+            lb.push(value)
+            inserted = true
+          }
+          lb.push(cur)
+        },
+        .None => unit
+      }
+      i = i + 1
+    }
+    if !inserted && !seen {
+      lb.push(value)
+    }
+  }
+  out
+}
+
+pub fn match_route(routes: List[Route], method: String, path: String) -> MatchResult / {} {
+  let actual = split_path(path)
+  let mut allowed = List[String].build { _ => unit }
+  let mut i = 0
+  while i < routes.len {
+    match routes.get(i) {
+      .Some(r) => {
+        match match_segments(r.segments, actual) {
+          .Some(params) => {
+            if r.method == method {
+              return MatchResult.Matched(r.handler, params)
+            }
+            if method == "HEAD" && r.method == "GET" {
+              return MatchResult.Matched(r.handler, params)
+            }
+            allowed = insert_sorted_unique(allowed, r.method)
+            if r.method == "GET" {
+              allowed = insert_sorted_unique(allowed, "HEAD")
+            }
+          },
+          .None => unit
+        }
+      },
+      .None => unit
+    }
+    i = i + 1
+  }
+  if allowed.len > 0 {
+    MatchResult.MethodNotAllowed(allowed.join(", "))
+  } else {
+    MatchResult.NotFound
+  }
+}

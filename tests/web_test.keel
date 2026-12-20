@@ -1,0 +1,583 @@
+module web_test
+
+import package std
+import package keel_web
+
+fn test_json_roundtrip_and_errors() -> Unit / {} {
+  let sample = keel_web.json.obj([
+    ("name", keel_web.json.Json.Str("Keel \"v0.6a\"\n\t✓")),
+    ("count", keel_web.json.Json.Int(-42)),
+    ("active", keel_web.json.Json.Bool(true)),
+    ("nothing", keel_web.json.Json.Null),
+    ("tags", keel_web.json.arr([
+      keel_web.json.Json.Str("async"),
+      keel_web.json.Json.Int(1)
+    ]))
+  ])
+  let text = keel_web.json.stringify(sample)
+  match keel_web.json.parse(text) {
+    .Ok(parsed) => {
+      std.test.assert_eq(keel_web.json.obj_str(parsed, "name"), .Some("Keel \"v0.6a\"\n\t✓"))
+      std.test.assert_eq(keel_web.json.obj_int(parsed, "count"), .Some(-42))
+      std.test.assert_eq(keel_web.json.obj_bool(parsed, "active"), .Some(true))
+    },
+    .Err(e) => std.test.fail("json parse failed: ${e}")
+  }
+
+  /* Surrogate pair \uD83D\uDE80 -> U+1F680 */
+  match keel_web.json.parse("\"\\uD83D\\uDE80\"") {
+    .Ok(.Str(s)) => std.test.assert_eq(s.byte_len(), 4),
+    _ => std.test.fail("expected decoded surrogate pair")
+  }
+
+  /* Trailing garbage rejected */
+  match keel_web.json.parse("{\"a\":1} extra") {
+    .Err(_) => unit,
+    .Ok(_) => std.test.fail("expected trailing garbage rejection")
+  }
+
+  /* Float formatting (RFC 8259: 1.0 not 1., non-finite -> null) & overflow rejection */
+  std.test.assert_eq(keel_web.json.stringify(keel_web.json.Json.Float(1.0)), "1.0")
+  match keel_web.json.parse("1.0") {
+    .Ok(.Float(v)) => std.test.assert(v == 1.0, "parsed 1.0"),
+    _ => std.test.fail("expected float 1.0")
+  }
+  std.test.assert_eq(keel_web.json.stringify(keel_web.json.Json.Float(1.0 / 0.0)), "null")
+  std.test.assert_eq(keel_web.json.stringify(keel_web.json.Json.Float(0.0 / 0.0)), "null")
+  match keel_web.json.parse("1e309") {
+    .Err(_) => unit,
+    .Ok(_) => std.test.fail("expected non-finite 1e309 rejection")
+  }
+  /* Exponent-aware fractional normalization (0.<323 zeros>1e324 == 1.0, 0.0e999999 == 0.0) */
+  let tiny_scaled = Bytes.build { b =>
+    b.push_string("0.")
+    let mut zi = 0
+    while zi < 323 {
+      b.push_byte(48)
+      zi = zi + 1
+    }
+    b.push_string("1e324")
+  }
+  match tiny_scaled.to_string() {
+    .Ok(ts) => {
+      match keel_web.json.parse(ts) {
+        .Ok(.Float(v)) => std.test.assert(v == 1.0, "0.<323 zeros>1e324 should parse as 1.0"),
+        _ => std.test.fail("expected 1.0 from normalized fractional exponent")
+      }
+    },
+    .Err(_) => std.test.fail("utf8")
+  }
+  match keel_web.json.parse("0.0e999999") {
+    .Ok(.Float(v)) => std.test.assert(v == 0.0, "0.0e999999 should parse as 0.0"),
+    _ => std.test.fail("expected 0.0 from zero with large exponent")
+  }
+
+  /* Exact Int64 bounds */
+  match keel_web.json.parse("9223372036854775807") {
+    .Ok(.Int(n)) => std.test.assert_eq(n, 9223372036854775807),
+    _ => std.test.fail("expected Int64 max")
+  }
+  match keel_web.json.parse("-9223372036854775808") {
+    .Ok(.Int(n)) => std.test.assert_eq(n, -9223372036854775807 - 1),
+    _ => std.test.fail("expected Int64 min")
+  }
+  match keel_web.json.parse("9223372036854775808") {
+    .Err(_) => unit,
+    .Ok(_) => std.test.fail("expected Int64 max+1 overflow rejection")
+  }
+  match keel_web.json.parse("-9223372036854775809") {
+    .Err(_) => unit,
+    .Ok(_) => std.test.fail("expected Int64 min-1 overflow rejection")
+  }
+}
+
+fn test_http_parser_security_and_framing() -> Unit / {} {
+  let cfg = std.http.default_config()
+
+  /* Smuggling: Content-Length + Transfer-Encoding rejected with 400 */
+  let smuggle = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".bytes()
+  match std.http.parse_request(smuggle, cfg) {
+    .Err((code, _)) => std.test.assert_eq(code, 400),
+    .Ok(_) => std.test.fail("expected smuggling rejection")
+  }
+
+  /* Conflicting duplicate Content-Length -> 400 */
+  let dup_cl = "POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nabcde".bytes()
+  match std.http.parse_request(dup_cl, cfg) {
+    .Err((code, _)) => std.test.assert_eq(code, 400),
+    .Ok(_) => std.test.fail("expected duplicate Content-Length rejection")
+  }
+
+  /* Oversized body -> 413 */
+  let small_cfg = cfg.copy(max_body_bytes = 4)
+  let big = "POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\n0123456789".bytes()
+  match std.http.parse_request(big, small_cfg) {
+    .Err((code, _)) => std.test.assert_eq(code, 413),
+    .Ok(_) => std.test.fail("expected 413 payload too large")
+  }
+
+  /* Chunked body decoding + query percent-decoding */
+  let chunked = "POST /search?q=hello+world&tag=keel%2F06 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".bytes()
+  match std.http.parse_request(chunked, cfg) {
+    .Ok(req) => {
+      std.test.assert_eq(req.path, "/search")
+      std.test.assert_eq(req.query_param("q"), .Some("hello world"))
+      std.test.assert_eq(req.query_param("tag"), .Some("keel/06"))
+      std.test.assert_eq(req.body_text(), .Ok("hello world"))
+    },
+    .Err((_, m)) => std.test.fail("chunked parse failed: ${m}")
+  }
+
+  /* Headerless HTTP/1.0 request */
+  let http10 = "GET /legacy HTTP/1.0\r\n\r\n".bytes()
+  match std.http.parse_request(http10, cfg) {
+    .Ok(req) => {
+      std.test.assert_eq(req.method, "GET")
+      std.test.assert_eq(req.path, "/legacy")
+      std.test.assert_eq(req.body.len, 0)
+    },
+    .Err((_, m)) => std.test.fail("headerless HTTP/1.0 failed: ${m}")
+  }
+
+  /* HEAD keeps Content-Length and suppresses body; 204 omits Content-Length */
+  let head_wire = std.http.serialize_response("HEAD", std.http.ok("hello"), true)
+  match head_wire.to_string() {
+    .Ok(s) => {
+      std.test.assert_eq(s, "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 5\r\nconnection: keep-alive\r\n\r\n")
+    },
+    .Err(_) => std.test.fail("invalid head wire")
+  }
+  let no_content_wire = std.http.serialize_response("DELETE", std.http.no_content(), false)
+  match no_content_wire.to_string() {
+    .Ok(s) => {
+      std.test.assert_eq(s, "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+    },
+    .Err(_) => std.test.fail("invalid 204 wire")
+  }
+
+  /* Strict RFC 9110 Transfer-Encoding rejection (multi-coding, duplicate TE, non-chunked) */
+  let bad_te1 = "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n".bytes()
+  match std.http.parse_request(bad_te1, cfg) {
+    .Err((code, _)) => std.test.assert_eq(code, 400),
+    .Ok(_) => std.test.fail("expected multi-coding Transfer-Encoding rejection")
+  }
+  let bad_te2 = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".bytes()
+  match std.http.parse_request(bad_te2, cfg) {
+    .Err((code, _)) => std.test.assert_eq(code, 400),
+    .Ok(_) => std.test.fail("expected duplicate Transfer-Encoding rejection")
+  }
+  let bad_te3 = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n".bytes()
+  match std.http.parse_request(bad_te3, cfg) {
+    .Err((code, _)) => std.test.assert_eq(code, 400),
+    .Ok(_) => std.test.fail("expected non-chunked Transfer-Encoding rejection")
+  }
+
+  /* Response status clamping & CRLF/CTL sanitization in serialize_response */
+  let bad_resp = std.http.Response(999, "OK\r\nX-Injected: 1", Map[String, String].build { _ => unit }, b"hi")
+  match std.http.serialize_response("GET", bad_resp, false).to_string() {
+    .Ok(s) => {
+      std.test.assert(s == "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi",
+        "unexpected sanitized response: ${s}")
+    },
+    .Err(_) => std.test.fail("invalid sanitized wire")
+  }
+
+  /* Log escaping neutralizes CRLF, ANSI ESC, and UTF-8 C1 control characters */
+  let escaped = keel_web.middleware.escape_log_text("/a\r\n\u{1b}[31m\u{85}b\\c")
+  std.test.assert_eq(escaped, "/a\\r\\n\\x1b[31m\\u0085b\\\\c")
+}
+
+record TaskItem(id: Int, title: String, done: Bool)
+
+fn task_to_json(t: TaskItem) -> keel_web.json.Json / {} {
+  keel_web.json.obj([
+    ("id", keel_web.json.Json.Int(t.id)),
+    ("title", keel_web.json.Json.Str(t.title)),
+    ("done", keel_web.json.Json.Bool(t.done))
+  ])
+}
+
+fn build_demo_app() -> keel_web.app.App / {} {
+  let store = Mutex[List[TaskItem]].new(List[TaskItem].build { _ => unit })
+  let next_id = Atomic[Int].new(1)
+  let auth_mw = keel_web.middleware.bearer_auth((tok) => {
+    if tok == "secret-token" { .Some("admin") } else { .None }
+  })
+
+  let ctrl = keel_web.router.ResourceController(
+    .Some(keel_web.middleware.Handler((ctx) => {
+      let items = store.with_lock { g => g.get() }
+      let arr = List[keel_web.json.Json].build { lb =>
+        let mut i = 0
+        while i < items.len {
+          match items.get(i) {
+            .Some(t) => lb.push(task_to_json(t)),
+            .None => unit
+          }
+          i = i + 1
+        }
+      }
+      ctx.json_ok(keel_web.json.arr(arr))
+    })),
+    .Some(keel_web.middleware.result_handler((ctx) => {
+      let body = ctx.json_body()?
+      let title = match keel_web.json.obj_str(body, "title") {
+        .Some(t) if t != "" => t,
+        _ => return .Err(keel_web.context.unprocessable("title is required"))
+      }
+      let id = next_id.fetch_add(1)
+      let item = TaskItem(id, title, false)
+      store.with_lock { g =>
+        let cur = g.get()
+        let updated = List[TaskItem].build { lb =>
+          let mut i = 0
+          while i < cur.len {
+            match cur.get(i) {
+              .Some(x) => lb.push(x),
+              .None => unit
+            }
+            i = i + 1
+          }
+          lb.push(item)
+        }
+        g.set(updated)
+      }
+      .Ok(ctx.json_created(task_to_json(item)))
+    })),
+    .Some(keel_web.middleware.result_handler((ctx) => {
+      let id = ctx.param_int("id")?
+      let items = store.with_lock { g => g.get() }
+      let mut i = 0
+      while i < items.len {
+        match items.get(i) {
+          .Some(t) if t.id == id => return .Ok(ctx.json_ok(task_to_json(t))),
+          _ => unit
+        }
+        i = i + 1
+      }
+      .Err(keel_web.context.not_found("task ${id} not found"))
+    })),
+    .Some(keel_web.middleware.result_handler((ctx) => {
+      let id = ctx.param_int("id")?
+      let body = ctx.json_body()?
+      let new_done = match keel_web.json.obj_bool(body, "done") {
+        .Some(b) => b,
+        .None => return .Err(keel_web.context.bad_request("boolean 'done' required"))
+      }
+      let found = store.with_lock { g =>
+        let cur = g.get()
+        let mut res: Option[TaskItem] = .None
+        let updated = List[TaskItem].build { lb =>
+          let mut i = 0
+          while i < cur.len {
+            match cur.get(i) {
+              .Some(t) => {
+                if t.id == id {
+                  let nt = t.copy(done = new_done)
+                  res = .Some(nt)
+                  lb.push(nt)
+                } else {
+                  lb.push(t)
+                }
+              },
+              .None => unit
+            }
+            i = i + 1
+          }
+        }
+        g.set(updated)
+        res
+      }
+      match found {
+        .Some(t) => .Ok(ctx.json_ok(task_to_json(t))),
+        .None => .Err(keel_web.context.not_found("task ${id} not found"))
+      }
+    })),
+    .Some(keel_web.middleware.result_handler((ctx) => {
+      let id = ctx.param_int("id")?
+      let removed = store.with_lock { g =>
+        let cur = g.get()
+        let mut did = false
+        let updated = List[TaskItem].build { lb =>
+          let mut i = 0
+          while i < cur.len {
+            match cur.get(i) {
+              .Some(t) => {
+                if t.id == id { did = true } else { lb.push(t) }
+              },
+              .None => unit
+            }
+            i = i + 1
+          }
+        }
+        g.set(updated)
+        did
+      }
+      if removed {
+        .Ok(std.http.no_content())
+      } else {
+        .Err(keel_web.context.not_found("task ${id} not found"))
+      }
+    }))
+  )
+
+  keel_web.app.empty()
+    .use_middleware(keel_web.middleware.recover_json())
+    .use_middleware(keel_web.middleware.request_id("x-request-id"))
+    .use_middleware(keel_web.middleware.cors("*"))
+    .get("/health", keel_web.middleware.Handler((_) => std.http.ok("ok")))
+    .get("/boom", keel_web.middleware.Handler((_) => {
+      panic("intentional handler crash")
+    }))
+    .get("/static/*filepath", keel_web.middleware.Handler((ctx) => {
+      match ctx.param("filepath") {
+        .Some(fp) => std.http.ok("file:${fp}"),
+        .None => std.http.not_found("missing")
+      }
+    }))
+    .get("/files/*rest/edit", keel_web.middleware.Handler((ctx) => {
+      match ctx.param("rest") {
+        .Some(r) => std.http.ok("edit:${r}"),
+        .None => std.http.not_found("missing")
+      }
+    }))
+    .scope("/api/v1", [auth_mw], (sub) => {
+      let sub_tag = keel_web.middleware.Middleware((ctx, next) => {
+        let resp = await next.run(ctx)
+        resp.with_header("x-sub-scope", "v1")
+      })
+      sub
+        .use_middleware(sub_tag)
+        .get("/whoami", keel_web.middleware.Handler((ctx) => {
+          let who = match ctx.local("auth_subject") { .Some(s) => s, .None => "anon" }
+          std.http.ok(who)
+        }))
+        .resources("/tasks", ctrl)
+    })
+}
+
+fn test_in_memory_router_middleware_and_crud() -> Unit / {IO, Async, Mut} {
+  let app = build_demo_app()
+  let empty_h = Map[String, String].build { _ => unit }
+  let auth_h = Map[String, String].build { m =>
+    let _ = m.insert("authorization", "Bearer secret-token")
+  }
+
+  /* Health + request-id + CORS */
+  let r1 = await app.dispatch(keel_web.app.test_request("GET", "/health", empty_h, Bytes.empty()))
+  std.test.assert_eq(r1.status, 200)
+  std.test.assert_eq(r1.body_text(), .Ok("ok"))
+  std.test.assert_eq(r1.header("x-request-id"), .Some("req-1"))
+  std.test.assert_eq(r1.header("access-control-allow-origin"), .Some("*"))
+
+  /* Wildcard routes (trailing and with suffix segment) */
+  let rw = await app.dispatch(keel_web.app.test_request("GET", "/static/js/app.js", empty_h, Bytes.empty()))
+  std.test.assert_eq(rw.status, 200)
+  std.test.assert_eq(rw.body_text(), .Ok("file:js/app.js"))
+
+  let rw_suf = await app.dispatch(keel_web.app.test_request("GET", "/files/a/b/edit", empty_h, Bytes.empty()))
+  std.test.assert_eq(rw_suf.status, 200)
+  std.test.assert_eq(rw_suf.body_text(), .Ok("edit:a/b"))
+
+  let rw_miss = await app.dispatch(keel_web.app.test_request("GET", "/files/notes", empty_h, Bytes.empty()))
+  std.test.assert_eq(rw_miss.status, 404)
+
+  /* 404 vs 405 Method Not Allowed */
+  let r404 = await app.dispatch(keel_web.app.test_request("GET", "/nope", empty_h, Bytes.empty()))
+  std.test.assert_eq(r404.status, 404)
+  let r405 = await app.dispatch(keel_web.app.test_request("DELETE", "/health", empty_h, Bytes.empty()))
+  std.test.assert_eq(r405.status, 405)
+  std.test.assert_eq(r405.header("allow"), .Some("GET, HEAD"))
+
+  /* Panic recovery -> 500 JSON */
+  let r500 = await app.dispatch(keel_web.app.test_request("GET", "/boom", empty_h, Bytes.empty()))
+  std.test.assert_eq(r500.status, 500)
+
+  /* Auth guard -> 401 without token, 200 with Bearer token */
+  let r401 = await app.dispatch(keel_web.app.test_request("GET", "/api/v1/whoami", empty_h, Bytes.empty()))
+  std.test.assert_eq(r401.status, 401)
+  let rwho = await app.dispatch(keel_web.app.test_request("GET", "/api/v1/whoami", auth_h, Bytes.empty()))
+  std.test.assert_eq(rwho.status, 200)
+  std.test.assert_eq(rwho.body_text(), .Ok("admin"))
+  std.test.assert_eq(rwho.header("x-sub-scope"), .Some("v1"))
+
+  /* Full REST CRUD via resources("/tasks", ...) */
+  let r_create = await app.dispatch(
+    keel_web.app.test_request("POST", "/api/v1/tasks", auth_h, "{\"title\":\"ship v0.6a\"}".bytes())
+  )
+  std.test.assert_eq(r_create.status, 201)
+
+  let r_show = await app.dispatch(keel_web.app.test_request("GET", "/api/v1/tasks/1", auth_h, Bytes.empty()))
+  std.test.assert_eq(r_show.status, 200)
+
+  let r_upd = await app.dispatch(
+    keel_web.app.test_request("PUT", "/api/v1/tasks/1", auth_h, "{\"done\":true}".bytes())
+  )
+  std.test.assert_eq(r_upd.status, 200)
+  match r_upd.body_text() {
+    .Ok(txt) => {
+      match keel_web.json.parse(txt) {
+        .Ok(j) => std.test.assert_eq(keel_web.json.obj_bool(j, "done"), .Some(true)),
+        .Err(e) => std.test.fail(e)
+      }
+    },
+    .Err(e) => std.test.fail(e)
+  }
+
+  let r_del = await app.dispatch(keel_web.app.test_request("DELETE", "/api/v1/tasks/1", auth_h, Bytes.empty()))
+  std.test.assert_eq(r_del.status, 204)
+
+  let r_gone = await app.dispatch(keel_web.app.test_request("GET", "/api/v1/tasks/1", auth_h, Bytes.empty()))
+  std.test.assert_eq(r_gone.status, 404)
+}
+
+fn test_live_http_server_keepalive_and_concurrency() -> Unit / {IO, Async, Mut} {
+  /* Client rejects caller-supplied Transfer-Encoding & malformed method/target before connecting */
+  let bad_te = Map[String, String].build { m =>
+    let _ = m.insert("Transfer-Encoding", "chunked")
+  }
+  match await std.http.request("127.0.0.1", 1, "POST", "/", bad_te, b"hi") {
+    .Err(e) => std.test.assert(e == "caller-supplied transfer-encoding not supported", "unexpected te err: ${e}"),
+    .Ok(_) => std.test.fail("expected client transfer-encoding rejection")
+  }
+  let empty_req_h = Map[String, String].build { _ => unit }
+  match await std.http.request("127.0.0.1", 1, "GET /", "/", empty_req_h, Bytes.empty()) {
+    .Err(_) => unit,
+    .Ok(_) => std.test.fail("expected invalid client method rejection")
+  }
+  match await std.http.request("127.0.0.1", 1, "GET", "/bad\r\nX-Inject: 1", empty_req_h, Bytes.empty()) {
+    .Err(_) => unit,
+    .Ok(_) => std.test.fail("expected invalid client target rejection")
+  }
+
+  let listener = match await std.net.listen("127.0.0.1", 0) {
+    .Ok(l) => l,
+    .Err(e) => {
+      if e == "unsupported" {
+        return unit
+      }
+      std.test.fail("listen failed: ${e}")
+      return unit
+    }
+  }
+  defer { let _ = listener.close() }
+  let (_, port) = match listener.local_addr() {
+    .Ok(a) => a,
+    .Err(e) => { std.test.fail("local_addr: ${e}"); return unit }
+  }
+
+  let app = build_demo_app()
+  let shutdown = Channel[Unit].new()
+  let auth_h = Map[String, String].build { m =>
+    let _ = m.insert("authorization", "Bearer secret-token")
+    let _ = m.insert("content-type", "application/json")
+  }
+
+  await async.scope { _ =>
+    let srv_task = await async.spawn {
+      await app.serve_until(listener, shutdown)
+    }
+
+    /* 1. Client GET /health + HEAD /health */
+    let g1 = match await std.http.get("127.0.0.1", port, "/health") {
+      .Ok(r) => r,
+      .Err(e) => { std.test.fail("GET /health: ${e}"); return unit }
+    }
+    std.test.assert_eq(g1.status, 200)
+    std.test.assert_eq(g1.body_text(), .Ok("ok"))
+
+    let empty_h = Map[String, String].build { _ => unit }
+    let h1 = match await std.http.request("127.0.0.1", port, "HEAD", "/health", empty_h, Bytes.empty()) {
+      .Ok(r) => r,
+      .Err(e) => { std.test.fail("HEAD /health: ${e}"); return unit }
+    }
+    std.test.assert_eq(h1.status, 200)
+    std.test.assert_eq(h1.header("content-length"), .Some("2"))
+    std.test.assert_eq(h1.body.len, 0)
+
+    /* 2. Authenticated POST + GET + Panic Recovery (500 doesn't kill server) */
+    let c1 = match await std.http.request("127.0.0.1", port, "POST", "/api/v1/tasks", auth_h, "{\"title\":\"live\"}".bytes()) {
+      .Ok(r) => r,
+      .Err(e) => { std.test.fail("POST task: ${e}"); return unit }
+    }
+    std.test.assert_eq(c1.status, 201)
+
+    let b1 = match await std.http.get("127.0.0.1", port, "/boom") {
+      .Ok(r) => r,
+      .Err(e) => { std.test.fail("GET /boom: ${e}"); return unit }
+    }
+    std.test.assert_eq(b1.status, 500)
+
+    /* 3. HTTP/1.1 keep-alive (2 sequential requests on 1 TCP stream) */
+    let ka = match await std.net.connect("127.0.0.1", port) {
+      .Ok(s) => s,
+      .Err(e) => { std.test.fail("keep-alive connect: ${e}"); return unit }
+    }
+    defer { let _ = ka.close() }
+    let _ = await ka.write_all("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n".bytes())
+    let resp1 = match await ka.read(4096) { .Ok(b) => b, .Err(e) => { std.test.fail(e); Bytes.empty() } }
+    std.test.assert(resp1.len > 0, "keep-alive first response non-empty")
+    let _ = await ka.write_all("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".bytes())
+    let resp2 = match await ka.read(4096) { .Ok(b) => b, .Err(e) => { std.test.fail(e); Bytes.empty() } }
+    std.test.assert(resp2.len > 0, "keep-alive second response non-empty")
+
+    /* 4. 10 concurrent HTTP clients */
+    let ok_count = Atomic[Int].new(0)
+    let tasks = MutList[Task[Unit]].new()
+    let mut k = 0
+    while k < 10 {
+      let t = await async.spawn {
+        match await std.http.get("127.0.0.1", port, "/health") {
+          .Ok(r) if r.status == 200 => { let _ = ok_count.fetch_add(1) },
+          _ => unit
+        }
+        unit
+      }
+      tasks.push(t)
+      k = k + 1
+    }
+    let mut j = 0
+    while j < tasks.len {
+      match tasks.get(j) { .Some(t) => { let _ = await t.join() }, .None => unit }
+      j = j + 1
+    }
+    std.test.assert_eq(ok_count.load(), 10)
+
+    /* 5. Graceful shutdown */
+    await shutdown.send(unit)
+    let _ = await srv_task.join()
+    unit
+  }
+
+  /* 6. Client skips 100 Continue interim response and handles headerless 204 */
+  let raw_l = match await std.net.listen("127.0.0.1", 0) {
+    .Ok(l) => l,
+    .Err(e) => { std.test.fail("raw listen: ${e}"); return unit }
+  }
+  defer { let _ = raw_l.close() }
+  let (_, raw_port) = match raw_l.local_addr() {
+    .Ok(a) => a,
+    .Err(e) => { std.test.fail("raw local_addr: ${e}"); return unit }
+  }
+  await async.scope { _ =>
+    let raw_srv = await async.spawn {
+      match await raw_l.accept() {
+        .Ok((s, _, _)) => {
+          defer { let _ = s.close() }
+          let _ = await s.read(4096)
+          let _ = await s.write_all("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n".bytes())
+          unit
+        },
+        .Err(_) => unit
+      }
+    }
+    let resp = match await std.http.get("127.0.0.1", raw_port, "/interim") {
+      .Ok(r) => r,
+      .Err(e) => { std.test.fail("100+204 client failed: ${e}"); return unit }
+    }
+    std.test.assert_eq(resp.status, 204)
+    std.test.assert_eq(resp.body.len, 0)
+    let _ = await raw_srv.join()
+    unit
+  }
+}

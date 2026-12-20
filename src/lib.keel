@@ -1,0 +1,10 @@
+package keel_web version "0.1.0"
+module lib
+
+pub import module json
+pub import module context
+pub import module middleware
+pub import module router
+pub import module app
+
+pub fn version() -> String / {} = "0.1.0"
