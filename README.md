@@ -1,6 +1,6 @@
 # keel-web
 
-Pure-Keel web framework built on top of `std.http` and `std.net` from [Keel](https://github.com/phillui-37/keel-lang).
+Pure-Keel web framework built on top of `std.http` and `std.net` from [Keel](https://github.com/keellang/keel-lang).
 
 ## Features
 
@@ -17,7 +17,7 @@ Add to `keel.toml`:
 ```toml
 [dependencies]
 std = { builtin = "std" }
-keel_web = { git = "https://github.com/phillui-37/keel-web.git", tag = "v0.1.0" }
+keel_web = { git = "https://github.com/keellang/keel-web.git", tag = "v0.1.0" }
 ```
 
 ## Test
